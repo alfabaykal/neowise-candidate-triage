@@ -365,6 +365,8 @@ describe("POST /api/triage", () => {
       const reply = await triage(server, "Цена");
       assert.deepEqual(reply.body, MANUAL_REVIEW);
       assert.deepEqual(logger.lines, ["triage: manual_review reason=provider_error"]);
+      // The model timer must be cleared: once the limit passes, nothing else may fire.
+      mock.timers.tick(MODEL_TIMEOUT_MS);
     });
 
     it("passes trimmed text to the model", async () => {
