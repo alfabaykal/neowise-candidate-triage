@@ -6,18 +6,28 @@ import { classify as mockClassify } from "./mock-ai.mjs";
 
 export const MODEL_TIMEOUT_MS = 300;
 export const MAX_BODY_BYTES = 64 * 1024;
+// After a 413 the server keeps reading and discarding the rest of the body for a while,
+// like nginx's lingering close, so the client gets to read the reply before the connection closes.
+export const LINGER_MAX_BYTES = 1024 * 1024;
+export const LINGER_MAX_MS = 5_000;
 export const TOPICS = new Set(["delivery", "pricing", "other"]);
 
 const html = await readFile(new URL("./index.html", import.meta.url));
 
 const MANUAL_REVIEW = Object.freeze({ status: "manual_review", topic: null, draft: null });
 const INVALID_INPUT = Object.freeze({ status: "invalid_input" });
+const TOO_LARGE = Object.freeze({ status: "too_large" });
 
 class ModelTimeoutError extends Error {}
 
 function json(response, status, body, headers = {}) {
-  response.writeHead(status, { "Content-Type": "application/json; charset=utf-8", ...headers });
-  response.end(JSON.stringify(body));
+  const payload = JSON.stringify(body);
+  response.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Content-Length": Buffer.byteLength(payload),
+    ...headers,
+  });
+  response.end(payload);
 }
 
 function isPlainObject(value) {
@@ -26,17 +36,61 @@ function isPlainObject(value) {
 
 /**
  * Reads the request body up to `limit` bytes.
- * Returns the body as a string, or null when it is larger than the limit.
- * An oversized body is drained without being stored, so memory stays bounded.
+ * Returns the body as a string, or null as soon as it grows past the limit.
+ * Reading stops at that point, so a client cannot keep the server reading an endless body.
  */
-async function readBody(request, limit) {
-  const chunks = [];
-  let size = 0;
-  for await (const chunk of request) {
-    size += chunk.length;
-    if (size <= limit) chunks.push(chunk);
-  }
-  return size > limit ? null : Buffer.concat(chunks).toString("utf8");
+function readBody(request, limit) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    const stop = () => {
+      request.off("data", onData);
+      request.off("end", onEnd);
+      request.off("error", onError);
+    };
+    const onData = (chunk) => {
+      size += chunk.length;
+      if (size > limit) {
+        stop();
+        request.pause();
+        resolve(null);
+        return;
+      }
+      chunks.push(chunk);
+    };
+    const onEnd = () => {
+      stop();
+      resolve(Buffer.concat(chunks).toString("utf8"));
+    };
+    const onError = (error) => {
+      stop();
+      reject(error);
+    };
+    request.on("data", onData);
+    request.on("end", onEnd);
+    request.on("error", onError);
+  });
+}
+
+/**
+ * Discards what is left of a rejected body, up to LINGER_MAX_BYTES or LINGER_MAX_MS.
+ * Past either bound the connection is closed, so an endless body cannot hold the server.
+ */
+function discardRest(request) {
+  let discarded = 0;
+  const close = () => request.socket.destroy();
+  const timer = setTimeout(close, LINGER_MAX_MS);
+  const done = () => clearTimeout(timer);
+  request.on("data", (chunk) => {
+    discarded += chunk.length;
+    if (discarded > LINGER_MAX_BYTES) {
+      done();
+      close();
+    }
+  });
+  request.on("end", done);
+  request.on("close", done);
+  request.resume();
 }
 
 /**
@@ -119,13 +173,27 @@ export async function triage(text, { classify, timeoutMs, logger }) {
 }
 
 async function handleTriage(request, response, options) {
-  if (Number(request.headers["content-length"]) > MAX_BODY_BYTES) {
-    return json(response, 400, INVALID_INPUT, { Connection: "close" });
+  const declaredTooLarge = Number(request.headers["content-length"]) > MAX_BODY_BYTES;
+  const body = declaredTooLarge ? null : await readBody(request, MAX_BODY_BYTES);
+  if (body === null) {
+    json(response, 413, TOO_LARGE);
+    return discardRest(request);
   }
-  const body = await readBody(request, MAX_BODY_BYTES);
-  const text = body === null ? null : parseTriageInput(body);
+  const text = parseTriageInput(body);
   if (text === null) return json(response, 400, INVALID_INPUT);
   return json(response, 200, await triage(text, options));
+}
+
+/**
+ * The path of a request target without its query string, or null if it does not parse.
+ * Follows the Node docs for message.url: a fixed origin is prepended, the Host header is not trusted.
+ */
+function pathnameOf(url) {
+  try {
+    return new URL(`http://localhost${url}`).pathname;
+  } catch {
+    return null;
+  }
 }
 
 export function createApp({
@@ -135,12 +203,13 @@ export function createApp({
 } = {}) {
   const options = { classify, timeoutMs, logger };
   return createServer(async (request, response) => {
-    if (request.method === "GET" && request.url === "/") {
+    const path = pathnameOf(request.url);
+    if (request.method === "GET" && path === "/") {
       response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
       response.end(html);
       return;
     }
-    if (request.method !== "POST" || request.url !== "/api/triage") {
+    if (request.method !== "POST" || path !== "/api/triage") {
       return json(response, 404, { status: "not_found" });
     }
     try {

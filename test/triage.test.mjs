@@ -2,17 +2,21 @@ import { describe, it, before, after, beforeEach, afterEach, mock } from "node:t
 import assert from "node:assert/strict";
 import { request } from "node:http";
 import { once } from "node:events";
+import { connect } from "node:net";
 import { classify as mockClassify } from "../mock-ai.mjs";
 import {
   createApp,
   parseModelOutput,
   parseTriageInput,
+  LINGER_MAX_BYTES,
+  LINGER_MAX_MS,
   MAX_BODY_BYTES,
   MODEL_TIMEOUT_MS,
 } from "../server.mjs";
 
 const MANUAL_REVIEW = { status: "manual_review", topic: null, draft: null };
 const INVALID_INPUT = { status: "invalid_input" };
+const TOO_LARGE = { status: "too_large" };
 
 function createLogger() {
   const lines = [];
@@ -57,6 +61,64 @@ function send(server, { method = "POST", path = "/api/triage", body = "", chunks
 }
 
 const triage = (server, text) => send(server, { body: JSON.stringify({ text }) });
+
+/**
+ * Opens a raw TCP connection and starts a chunked POST /api/triage on it.
+ * A raw socket keeps writing whatever the server answers, so the test decides what the client does.
+ * `reply` resolves with the parsed answer, `closed` once the connection is gone.
+ */
+async function startUpload(server) {
+  const { port } = server.address();
+  const accepted = once(server, "connection");
+  const socket = connect(port, "127.0.0.1");
+  await once(socket, "connect");
+  const [serverSide] = await accepted;
+  // Writing after the server closed the connection fails with EPIPE or ECONNRESET: expected here.
+  socket.on("error", () => {});
+  let closed = false;
+  const closedPromise = new Promise((resolve) => {
+    socket.on("close", () => {
+      closed = true;
+      resolve();
+    });
+  });
+  let received = "";
+  const reply = new Promise((resolve) => {
+    socket.on("data", (data) => {
+      received += data.toString("utf8");
+      const headerEnd = received.indexOf("\r\n\r\n");
+      if (headerEnd === -1) return;
+      const head = received.slice(0, headerEnd);
+      const length = Number(/content-length: (\d+)/i.exec(head)[1]);
+      const body = received.slice(headerEnd + 4);
+      if (Buffer.byteLength(body) < length) return;
+      resolve({ status: Number(head.split(" ")[1]), body: JSON.parse(body) });
+    });
+  });
+  socket.write("POST /api/triage HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n");
+  const upload = {
+    reply,
+    closed: closedPromise,
+    isClosed: () => closed,
+    /** Bytes the server has read from this connection so far. */
+    serverBytesRead: () => serverSide.bytesRead,
+    /** Sends `data` as one chunk of the chunked body. Returns false when the socket buffer is full. */
+    write(data) {
+      const frame = Buffer.concat([Buffer.from(`${data.length.toString(16)}\r\n`), data, Buffer.from("\r\n")]);
+      return socket.write(frame);
+    },
+    /** Keeps writing whenever the socket accepts more, until the connection closes. */
+    writeUntilClosed() {
+      const data = Buffer.alloc(64 * 1024, "a");
+      const pump = () => {
+        while (!closed && upload.write(data));
+      };
+      socket.on("drain", pump);
+      pump();
+    },
+  };
+  return upload;
+}
 
 /** A classify that reports when it was called and hands the test its signal. */
 function spyClassify(inner) {
@@ -199,19 +261,39 @@ describe("POST /api/triage", () => {
       }
     });
 
-    it("returns 400 for a body over the size limit", async () => {
+    it("returns 413 for a body over the size limit", async () => {
       const body = JSON.stringify({ text: "a".repeat(MAX_BODY_BYTES) });
       const reply = await send(server, { body });
-      assert.equal(reply.status, 400);
-      assert.deepEqual(reply.body, INVALID_INPUT);
+      assert.equal(reply.status, 413);
+      assert.deepEqual(reply.body, TOO_LARGE);
     });
 
-    it("returns 400 for a chunked body over the size limit", async () => {
+    it("returns 413 for a chunked body over the size limit", async () => {
       const part = "a".repeat(16 * 1024);
       const chunks = ['{"text":"', ...Array(5).fill(part), '"}'];
       const reply = await send(server, { chunks });
-      assert.equal(reply.status, 400);
-      assert.deepEqual(reply.body, INVALID_INPUT);
+      assert.equal(reply.status, 413);
+      assert.deepEqual(reply.body, TOO_LARGE);
+    });
+
+    it("closes the connection once an endless oversized body passes the discard limit", async () => {
+      const upload = await startUpload(server);
+      upload.writeUntilClosed();
+      // The discard timer runs on the mocked clock and is never advanced here,
+      // so only the byte limit can close this connection.
+      await upload.closed;
+      assert.ok(upload.serverBytesRead() > MAX_BODY_BYTES + LINGER_MAX_BYTES);
+    });
+
+    it("answers 413 and closes the connection when an oversized body stalls", async () => {
+      const upload = await startUpload(server);
+      upload.write(Buffer.alloc(MAX_BODY_BYTES + 1, "a"));
+      const reply = await upload.reply;
+      assert.equal(reply.status, 413);
+      assert.deepEqual(reply.body, TOO_LARGE);
+      assert.equal(upload.isClosed(), false);
+      mock.timers.tick(LINGER_MAX_MS);
+      await upload.closed;
     });
 
     it("accepts a chunked body under the size limit", async () => {
@@ -227,6 +309,18 @@ describe("POST /api/triage", () => {
       const missing = await send(server, { method: "GET", path: "/nope" });
       assert.equal(missing.status, 404);
       assert.deepEqual(missing.body, { status: "not_found" });
+    });
+
+    it("routes by path and ignores the query string", async () => {
+      const page = await send(server, { method: "GET", path: "/?utm_source=mail" });
+      assert.equal(page.status, 200);
+      assert.match(page.body, /<form/);
+      const reply = await send(server, {
+        path: "/api/triage?source=form",
+        body: JSON.stringify({ text: "Когда доставка?" }),
+      });
+      assert.equal(reply.status, 200);
+      assert.equal(reply.body.topic, "delivery");
     });
   });
 
