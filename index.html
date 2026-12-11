@@ -8,28 +8,142 @@
     body { max-width: 40rem; margin: 2rem auto; padding: 0 1rem; font: 1rem/1.5 system-ui, sans-serif; }
     textarea { box-sizing: border-box; display: block; width: 100%; margin: .5rem 0; padding: .5rem; font: inherit; }
     button { padding: .4rem .8rem; font: inherit; }
-    pre { white-space: pre-wrap; }
+    button[aria-disabled="true"] { opacity: .6; cursor: progress; }
+    .message { margin: 1rem 0; }
+    .message[data-kind="error"] { color: #a40000; }
+    .topic { margin: 1rem 0 .5rem; }
   </style>
 </head>
 <body>
   <h1>Входящие заявки</h1>
-  <form>
+  <form novalidate>
     <label for="message">Текст заявки</label>
     <textarea id="message" rows="4"></textarea>
     <button type="submit">Разобрать заявку</button>
   </form>
-  <pre id="result" aria-live="polite"></pre>
+
+  <p id="status" class="message" role="status" aria-live="polite"></p>
+
+  <section id="result" hidden aria-labelledby="result-title">
+    <h2 id="result-title">Результат</h2>
+    <p class="topic">Тема: <strong id="topic"></strong></p>
+    <label for="draft">Черновик ответа (можно отредактировать перед отправкой)</label>
+    <textarea id="draft" rows="6"></textarea>
+  </section>
+
   <script type="module">
+    const TOPIC_LABELS = { delivery: "Доставка", pricing: "Цена", other: "Другое" };
+    const MESSAGES = {
+      emptyInput: "Введите текст заявки.",
+      pending: "Разбираем заявку…",
+      manualReview: "Не удалось подготовить черновик автоматически. Разберите заявку вручную.",
+      invalidInput: "Сервер не принял текст заявки. Проверьте, что поле заполнено.",
+      tooLarge: "Текст заявки слишком длинный. Сократите его и отправьте ещё раз.",
+      network: "Не удалось связаться с сервером. Проверьте подключение и попробуйте ещё раз.",
+      unexpected: "Сервер вернул неожиданный ответ. Попробуйте ещё раз.",
+    };
+
     const form = document.querySelector("form");
+    const message = document.querySelector("#message");
+    const button = form.querySelector("button");
+    const buttonLabel = button.textContent;
+    const status = document.querySelector("#status");
     const result = document.querySelector("#result");
+    const topic = document.querySelector("#topic");
+    const draft = document.querySelector("#draft");
+
+    // Each request gets a number; only the reply to the latest one is shown.
+    let latestRequestId = 0;
+
+    function showStatus(text, kind = "info") {
+      status.textContent = text;
+      status.dataset.kind = kind;
+    }
+
+    function clearResult() {
+      result.hidden = true;
+      topic.textContent = "";
+      draft.value = "";
+    }
+
+    // aria-disabled instead of disabled: a disabled button loses keyboard focus,
+    // so the user would land at the top of the page after the reply.
+    let isPending = false;
+
+    function setPending(pending) {
+      isPending = pending;
+      button.setAttribute("aria-disabled", String(pending));
+      button.textContent = pending ? MESSAGES.pending : buttonLabel;
+      form.setAttribute("aria-busy", String(pending));
+    }
+
+    function render(outcome) {
+      const { ok, httpStatus, data } = outcome;
+      if (!ok) return showStatus(MESSAGES.network, "error");
+      if (httpStatus === 400 && data?.status === "invalid_input") {
+        return showStatus(MESSAGES.invalidInput, "error");
+      }
+      if (httpStatus === 413 && data?.status === "too_large") {
+        return showStatus(MESSAGES.tooLarge, "error");
+      }
+      if (httpStatus === 200 && data?.status === "manual_review") {
+        return showStatus(MESSAGES.manualReview, "error");
+      }
+      const isReady =
+        httpStatus === 200 &&
+        data?.status === "ready" &&
+        Object.hasOwn(TOPIC_LABELS, data.topic) &&
+        typeof data.draft === "string" &&
+        data.draft.trim() !== "";
+      if (!isReady) return showStatus(MESSAGES.unexpected, "error");
+
+      showStatus("");
+      topic.textContent = TOPIC_LABELS[data.topic];
+      draft.value = data.draft;
+      result.hidden = false;
+    }
+
+    async function requestTriage(text) {
+      let reply;
+      try {
+        reply = await fetch("/api/triage", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text }),
+        });
+      } catch {
+        return { ok: false };
+      }
+      let data = null;
+      try {
+        data = await reply.json();
+      } catch {
+        // Not JSON: render() treats it as an unexpected reply.
+      }
+      return { ok: true, httpStatus: reply.status, data };
+    }
+
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
-      const reply = await fetch("/api/triage", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: document.querySelector("#message").value }),
-      });
-      result.textContent = JSON.stringify(await reply.json(), null, 2);
+      if (isPending) return;
+      const requestId = ++latestRequestId;
+      clearResult();
+
+      const text = message.value.trim();
+      if (text === "") {
+        setPending(false);
+        showStatus(MESSAGES.emptyInput, "error");
+        message.focus();
+        return;
+      }
+
+      setPending(true);
+      showStatus(MESSAGES.pending);
+      const outcome = await requestTriage(text);
+      if (requestId !== latestRequestId) return;
+
+      setPending(false);
+      render(outcome);
     });
   </script>
 </body>

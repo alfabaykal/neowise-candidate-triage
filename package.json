@@ -1,0 +1,14 @@
+{
+  "name": "neowise-candidate-triage",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "AI helper for incoming requests: topic and draft reply for a manager",
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=20.11"
+  }
+}
